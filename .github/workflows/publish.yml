@@ -29,8 +29,10 @@ jobs:
       - name: Build for publish
         run: npx tsc -p tsconfig.publish.json
 
+      # The 1.x line lives on the next branch until the cell swap. It never
+      # takes the latest dist-tag: install it with @spekoai/client@next.
       - name: Publish with provenance
-        run: npm publish --provenance --access public
+        run: npm publish --provenance --access public --tag next
 
       - name: Create GitHub release
         env:
@@ -40,4 +42,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --title "v${VERSION}" \
             --generate-notes \
+            --prerelease \
             --verify-tag

@@ -6,7 +6,7 @@ Speko is a voice agent platform for business phone calls: teams build, test, run
 
 | | |
 |---|---|
-| Install | `npm install @spekoai/client` |
+| Install | `npm install @spekoai/client@next` (1.x) |
 | Docs | https://docs.speko.ai/client |
 | Site | https://speko.com |
 
@@ -63,7 +63,7 @@ Do not pass Speko API keys to browser code.
 | `transportToken`   | `string`                 | Browser-safe media transport token returned by your server.                      |
 | `transportUrl`     | `string`                 | Media transport URL returned by your server.                                     |
 
-`conversationToken` and `livekitUrl` are still accepted as legacy aliases.
+1.0 removed the legacy `conversationToken` and `livekitUrl` names: pass `transportToken` and `transportUrl`. See [MIGRATION.md](./MIGRATION.md).
 
 Shared options:
 

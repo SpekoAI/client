@@ -53,10 +53,20 @@ describe('VoiceConversation.create', () => {
     constructorSpy.mockClear();
   });
 
-  it('connects directly when given conversationToken + livekitUrl', async () => {
+  it('refuses the removed conversationToken + livekitUrl names', async () => {
+    await expect(
+      VoiceConversation.create({
+        conversationToken: 'tok_legacy',
+        livekitUrl: 'wss://lk.example',
+      } as unknown as Parameters<typeof VoiceConversation.create>[0]),
+    ).rejects.toThrow(TypeError);
+    expect(constructorSpy).not.toHaveBeenCalled();
+  });
+
+  it('connects with transportToken + transportUrl and passes the callbacks it was given', async () => {
     const conv = await VoiceConversation.create({
-      conversationToken: 'tok_legacy',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok_legacy',
+      transportUrl: 'wss://lk.example',
     });
 
     expect(conv.getId()).toBe('conv_xyz');
@@ -101,8 +111,8 @@ describe('VoiceConversation.create', () => {
     const onMessage = vi.fn();
 
     await VoiceConversation.create({
-      conversationToken: 'tok_legacy',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok_legacy',
+      transportUrl: 'wss://lk.example',
       overrides: { agent: { language: 'fr' } },
       audioConstraints: { echoCancellation: true },
       inputDeviceId: 'mic-1',
@@ -137,8 +147,8 @@ describe('VoiceConversation — onTranscript and transcript getter', () => {
     const onTranscript = vi.fn();
 
     const conv = await VoiceConversation.create({
-      conversationToken: 'tok',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
       onMessage,
       onTranscript,
     });
@@ -182,8 +192,8 @@ describe('VoiceConversation — onTranscript and transcript getter', () => {
     const onMessage = vi.fn();
 
     await VoiceConversation.create({
-      conversationToken: 'tok',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
       onMessage,
     });
 
@@ -195,8 +205,8 @@ describe('VoiceConversation — onTranscript and transcript getter', () => {
 
   it('transcript getter returns empty list before any messages', async () => {
     const conv = await VoiceConversation.create({
-      conversationToken: 'tok',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
     });
     expect(conv.transcript).toEqual([]);
   });
@@ -205,8 +215,8 @@ describe('VoiceConversation — onTranscript and transcript getter', () => {
     const onTranscript = vi.fn();
 
     const conv = await VoiceConversation.create({
-      conversationToken: 'tok',
-      livekitUrl: 'wss://lk.example',
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
       onTranscript,
     });
 

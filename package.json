@@ -1,6 +1,6 @@
 {
   "name": "@spekoai/client",
-  "version": "0.0.17",
+  "version": "1.0.0",
   "description": "Official browser client for Speko: talk to AI voice agents in real time, listen to live calls, and take over a call from the browser.",
   "license": "MIT",
   "author": "Speko",
@@ -32,6 +32,10 @@
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.publish.json",
+    "test": "vitest run"
+  },
   "files": [
     "dist",
     "README.md",
@@ -70,6 +74,9 @@
     "tslib": "^2.3.0"
   },
   "devDependencies": {
-    "typescript": "~6.0.3"
+    "typescript": "~6.0.3",
+    "vite": "^7",
+    "vitest": "^4",
+    "jsdom": "^27"
   }
 }

@@ -25,18 +25,9 @@ export class VoiceConversation {
    * your backend via `POST /v1/sessions`.
    */
   static async create(options: CreateOptions): Promise<VoiceConversation> {
-    const credentials = options as CreateOptions & {
-      readonly conversationToken?: string;
-      readonly livekitUrl?: string;
-      readonly transportToken?: string;
-      readonly transportUrl?: string;
-    };
-    const conversationToken = credentials.transportToken ?? credentials.conversationToken;
-    const livekitUrl = credentials.transportUrl ?? credentials.livekitUrl;
-    if (!conversationToken || !livekitUrl) {
-      throw new TypeError(
-        'VoiceConversation.create requires transportToken + transportUrl, or legacy conversationToken + livekitUrl.',
-      );
+    const { transportToken, transportUrl } = options;
+    if (!transportToken || !transportUrl) {
+      throw new TypeError('VoiceConversation.create requires transportToken and transportUrl.');
     }
 
     const cell: TranscriptCell = { list: [] };
@@ -71,11 +62,11 @@ export class VoiceConversation {
       callbacks,
     };
     const connection: ConversationConnection =
-      credentials.transport === 'daily'
-        ? new DailyConnection({ token: conversationToken, url: livekitUrl, ...common })
+      options.transport === 'daily'
+        ? new DailyConnection({ token: transportToken, url: transportUrl, ...common })
         : new WebRTCConnection({
-            conversationToken,
-            livekitUrl,
+            conversationToken: transportToken,
+            livekitUrl: transportUrl,
             ...(options.overrides && { overrides: options.overrides }),
             ...common,
           });
