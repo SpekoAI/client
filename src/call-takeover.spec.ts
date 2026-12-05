@@ -301,8 +301,9 @@ describe('CallTakeover', () => {
     expect(mic.stop).toHaveBeenCalled();
   });
 
-  it('one signal alone is no take-over: TAKE_OVER_FAILED, and the browser leaves', async () => {
-    for (const only of ['subscriber', 'fence'] as const) {
+  it.each(['subscriber', 'fence'] as const)(
+    'one signal alone (%s) is no take-over: TAKE_OVER_FAILED, and the browser leaves',
+    async (only) => {
       afterPublish(() => {
         if (only === 'subscriber') {
           agent();
@@ -311,12 +312,19 @@ describe('CallTakeover', () => {
           fence();
         }
       });
-      const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
-      expect((error as SpekoClientError).code, only).toBe('TAKE_OVER_FAILED');
-      expect(fake.disconnect, only).toHaveBeenCalled();
-      fake.remoteParticipants.clear();
-    }
-  });
+      const statuses: string[] = [];
+      const error = await CallTakeover.connect({
+        url: 'wss://media.test',
+        token: 'tok_join',
+        confirmTimeoutMs: 1300,
+        onStatusChange: (status) => statuses.push(status),
+      }).catch((err: unknown) => err);
+      expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+      expect(statuses).toEqual(['connecting', 'failed']);
+      expect(fake.disconnect).toHaveBeenCalledTimes(1);
+      expect(mic.stop).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('an agent still heard on another track holds the take-over back', async () => {
     afterPublish(() => {
@@ -365,7 +373,7 @@ describe('CallTakeover', () => {
     expect(takeover.status).toBe('live');
   });
 
-  it('waits while offline and goes live once reconnected', async () => {
+  it('waits while offline and settles a full second once reconnected', async () => {
     afterPublish(() => {
       confirm();
       fake.offline = true;
@@ -379,7 +387,8 @@ describe('CallTakeover', () => {
     const { takeover, statuses } = await connectTakeover({ confirmTimeoutMs: 4000 });
     expect(takeover.status).toBe('live');
     expect(statuses).toEqual(['connecting', 'live']);
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1200);
+    // Offline, nothing settles; once connected again the second starts over.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2150);
   });
 
   it('a caller who hangs up while the take-over settles leaves it unconfirmed', async () => {
@@ -409,6 +418,60 @@ describe('CallTakeover', () => {
       }, 10);
     });
     const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it("a full reconnect's own teardown is no fence, even with the microphone heard after it", async () => {
+    afterPublish(() => {
+      const first = agent();
+      // LiveKit rebuilds every remote publication as a new object under the same sid.
+      for (const publication of [...first.audioTrackPublications.values()]) {
+        fire('trackUnsubscribed', { kind: 'audio', detach: () => [] }, publication, first);
+        publication.isSubscribed = false;
+        first.audioTrackPublications.set(publication.trackSid, { trackSid: publication.trackSid, isSubscribed: false });
+      }
+      republish();
+      heard();
+    });
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it('agent audio heard again while settling restarts the second; the later fence goes live', async () => {
+    const statuses: string[] = [];
+    let beforeRealFence: string[] = [];
+    afterPublish(() => {
+      const first = agent();
+      heard();
+      unsubscribe(first);
+      setTimeout(() => {
+        // Heard again before the second ends: a break.
+        first.audioTrackPublications.get('TR_agent-1')!.isSubscribed = true;
+        fire(
+          'trackSubscribed',
+          { kind: 'audio', attach: () => Object.assign(document.createElement('audio'), { play: async () => {} }) },
+          {},
+          first,
+        );
+      }, 500);
+      setTimeout(() => {
+        beforeRealFence = [...statuses];
+        unsubscribe(first); // the real fence, later
+      }, 1700);
+    });
+    const takeover = await CallTakeover.connect({
+      url: 'wss://media.test',
+      token: 'tok_join',
+      confirmTimeoutMs: 4000,
+      onStatusChange: (status) => statuses.push(status),
+    });
+    expect(beforeRealFence).toEqual(['connecting']);
+    expect(takeover.status).toBe('live');
+  });
+
+  it('a deadline that ends inside the settling second fails', async () => {
+    afterPublish(confirm);
+    const error = await connectTakeover({ confirmTimeoutMs: 500 }).catch((err: unknown) => err);
     expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
   });
 

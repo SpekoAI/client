@@ -68,7 +68,9 @@ export interface CallTakeoverCommonOptions {
   /**
    * How long to wait, after the microphone reached the call, for the
    * take-over to show in the room (someone hears your microphone and this
-   * browser no longer receives the agent's audio). Default 20000 ms.
+   * browser no longer receives the agent's audio). Default 20000 ms. The two
+   * signals must hold together for one second, which counts against this
+   * timeout, so a value of 1000 ms or less never goes live.
    */
   readonly confirmTimeoutMs?: number;
   /**
