@@ -39,6 +39,7 @@
   "files": [
     "dist",
     "README.md",
+    "MIGRATION.md",
     "LICENSE"
   ],
   "exports": {

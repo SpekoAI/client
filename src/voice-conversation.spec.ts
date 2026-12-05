@@ -63,6 +63,21 @@ describe('VoiceConversation.create', () => {
     expect(constructorSpy).not.toHaveBeenCalled();
   });
 
+  it('refuses mixed and incomplete credentials before any connection starts', async () => {
+    for (const options of [
+      { transportToken: 'current', transportUrl: 'wss://current.example', conversationToken: 'retired' },
+      { transportToken: 'current', transportUrl: 'wss://current.example', livekitUrl: undefined },
+      { transportToken: '', transportUrl: 'wss://current.example' },
+      { transportToken: 'current' },
+      undefined,
+    ]) {
+      await expect(
+        VoiceConversation.create(options as unknown as Parameters<typeof VoiceConversation.create>[0]),
+      ).rejects.toThrow(TypeError);
+    }
+    expect(constructorSpy).not.toHaveBeenCalled();
+  });
+
   it('connects with transportToken + transportUrl and passes the callbacks it was given', async () => {
     const conv = await VoiceConversation.create({
       transportToken: 'tok_legacy',

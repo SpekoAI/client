@@ -25,9 +25,22 @@ export class VoiceConversation {
    * your backend via `POST /v1/sessions`.
    */
   static async create(options: CreateOptions): Promise<VoiceConversation> {
-    const { transportToken, transportUrl } = options;
-    if (!transportToken || !transportUrl) {
-      throw new TypeError('VoiceConversation.create requires transportToken and transportUrl.');
+    const transportToken: unknown = options?.transportToken;
+    const transportUrl: unknown = options?.transportUrl;
+    // 0.x connection keys are refused even next to the current ones (or set
+    // to undefined), so a half-migrated object fails before any media starts.
+    if (
+      !options ||
+      'conversationToken' in options ||
+      'livekitUrl' in options ||
+      typeof transportToken !== 'string' ||
+      !transportToken ||
+      typeof transportUrl !== 'string' ||
+      !transportUrl
+    ) {
+      throw new TypeError(
+        'VoiceConversation.create requires transportToken and transportUrl. The 0.x conversationToken and livekitUrl are retired.',
+      );
     }
 
     const cell: TranscriptCell = { list: [] };
@@ -114,6 +127,7 @@ export class VoiceConversation {
     await this.connection.startAudioPlayback();
   }
 
+  /** Kept from 0.x; the agent ignores it. Use {@link sendChatMessage}. */
   sendUserMessage(text: string): void {
     this.connection.publish({ type: 'user_message', text });
   }
@@ -127,6 +141,7 @@ export class VoiceConversation {
     await this.connection.sendChatText(text);
   }
 
+  /** Kept from 0.x; the agent ignores it. Send context from your backend with `POST /v1/calls/:id/messages`. */
   sendContextualUpdate(text: string): void {
     this.connection.publish({ type: 'contextual_update', text });
   }

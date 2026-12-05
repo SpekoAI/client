@@ -10,6 +10,9 @@ import {
   RoomEvent,
   Track,
   TrackEvent,
+  ConnectionState,
+  type RemoteParticipant,
+  type RemoteTrackPublication,
 } from 'livekit-client';
 import { CALL_OVER_REASONS, reasonName } from './call-room.js';
 import { SpekoClientError } from './errors.js';
@@ -63,9 +66,9 @@ export type CallTakeoverOptions = CallTakeoverCommonOptions &
 
 export interface CallTakeoverCommonOptions {
   /**
-   * How long to wait, after the microphone reached the call, for Speko to
-   * confirm the take-over (the agent is silent and the caller hears you).
-   * Default 20000 ms.
+   * How long to wait, after the microphone reached the call, for the
+   * take-over to show in the room (someone hears your microphone and this
+   * browser no longer receives the agent's audio). Default 20000 ms.
    */
   readonly confirmTimeoutMs?: number;
   /**
@@ -123,20 +126,21 @@ type JoinResult = { readonly ok: true } | { readonly ok: false; readonly cause: 
 const ROLE_ORDER: readonly CallTakeoverSpeaker[] = ['you', 'agent', 'caller'];
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 20_000;
+// The cell's identity prefix for a browser that takes a call over (web-join).
+const SUPERVISOR_PREFIX = 'web-join-';
+// How long the take-over must still show in the room after it first did.
+const FENCE_SETTLE_MS = 1_000;
 
-// Sent by the agent, to this browser alone, once it has gone silent for it
-// (worker agent.py `_ack_bridge_muted`). The server's own `transfer_completed`
-// is only the request to mute, so it is not enough.
-const CONTROL_TOPIC = 'speko.control';
-const BRIDGE_MUTED = 'bridge_muted';
 
 /**
  * Takes a live call over from the browser: you talk to the caller with your
  * microphone, and the agent goes silent until you hand the call back.
  *
- * The take-over starts when your microphone track reaches the call. The
- * server then connects your audio to a phone caller and tells the agent to
- * stop listening and speaking. When you hand back (or your browser leaves),
+ * The take-over starts when your microphone track reaches the call. Speko then
+ * cuts the agent off from you and the caller, connects your audio to the
+ * caller, and tells the agent to stop listening and speaking. `connect()`
+ * confirms the take-over from what this browser sees of the room: someone is
+ * subscribed to your microphone, and you no longer receive the agent's audio. When you hand back (or your browser leaves),
  * the agent learns that a teammate spoke to the caller, which it did not
  * hear, and asks the caller whether there is anything else.
  *
@@ -157,10 +161,20 @@ export class CallTakeover {
   // setMuted calls run one after another; a `Muted` event while one runs is ours.
   private muteChain: Promise<void> = Promise.resolve();
   private muteOpsInFlight = 0;
-  private takeOverConfirmed = false;
-  private confirmation: ((confirmed: boolean) => void) | null = null;
+  // Set while connect() waits for the take-over: re-reads the room.
+  private confirmation: { check: () => void; settle: (confirmed: boolean) => void } | null = null;
+  // The two room signals of the cell's take-over: someone subscribed to this
+  // microphone, and this browser lost its subscription to an agent audio track
+  // the agent still publishes. Both are kept across a resumed connection and
+  // lose their meaning when a full reconnect publishes everything again.
+  // The microphone publication someone subscribed to, and each agent audio
+  // track this browser lost, by track sid, with the agent that publishes it.
+  private microphoneHeard: string | null = null;
+  private readonly agentAudioLost = new Set<RemoteTrackPublication>();
+  private readonly options: CallTakeoverOptions;
 
-  private constructor(private readonly options: CallTakeoverOptions) {
+  private constructor(options: CallTakeoverOptions) {
+    this.options = options;
     this.playback = new RemoteAudioPlayback({
       outputDeviceId: options.outputDeviceId,
       // A private call must not reach a device the user did not choose.
@@ -173,17 +187,21 @@ export class CallTakeover {
   }
 
   /**
-   * Take the microphone, join the call, and resolve once Speko confirms the
-   * take-over: the caller hears you and the agent is silent. Rejects with a
+   * Take the microphone, join the call, and resolve once the take-over shows
+   * in the room: someone is subscribed to your microphone and this browser no
+   * longer receives the agent's audio, because Speko started cutting the agent
+   * off. This is not an acknowledgement from the agent, and it cannot show who
+   * hears you: Speko connects the caller to you right after the cut, out of
+   * this browser's sight. Rejects with a
    * `SpekoClientError` whose `code` is:
    *
    * - `MICROPHONE_FAILED`: the browser gave no microphone. Nothing joined the
    *   call, so the agent carries on.
    * - `CONNECTION_FAILED`: the join failed, for example because the token
    *   expired, or `credentials()` rejected.
-   * - `TAKE_OVER_FAILED`: the microphone reached the call but Speko did not
-   *   confirm the take-over within `confirmTimeoutMs`. The browser leaves and
-   *   the agent carries on.
+   * - `TAKE_OVER_FAILED`: the microphone reached the call but the take-over
+   *   was not seen within `confirmTimeoutMs`. The browser leaves and the agent
+   *   carries on.
    *
    * If the call ends while the join is in progress, `connect()` resolves to a
    * take-over whose status is already `ended`, after `onEnded` fired with
@@ -351,39 +369,69 @@ export class CallTakeover {
     this.options.onError?.(new SpekoClientError('The microphone stopped', 'MICROPHONE_FAILED'));
   }
 
+  // The take-over counts once it has shown in the room, connected, for
+  // FENCE_SETTLE_MS without a break, all within `timeoutMs`: an agent's
+  // unpublish can reach this browser as lost media a moment before the
+  // publication itself goes. A break starts the settling again.
   private waitForTakeOver(timeoutMs: number): Promise<boolean> {
-    if (this.takeOverConfirmed) return Promise.resolve(true);
     return new Promise((resolve) => {
-      const timer = setTimeout(() => settle(false), timeoutMs);
+      let settling: ReturnType<typeof setTimeout> | undefined;
+      const deadline = setTimeout(() => settle(false), timeoutMs);
       const settle = (confirmed: boolean) => {
-        clearTimeout(timer);
+        clearTimeout(deadline);
+        clearTimeout(settling);
         this.confirmation = null;
         resolve(confirmed);
       };
-      this.confirmation = settle;
+      const check = () => {
+        if (!this.fencedNow()) {
+          clearTimeout(settling);
+          settling = undefined;
+          return;
+        }
+        settling ??= setTimeout(() => {
+          settling = undefined;
+          if (this.fencedNow()) settle(true);
+        }, FENCE_SETTLE_MS);
+      };
+      this.confirmation = { check, settle };
+      check();
     });
   }
 
-  private onControlData(payload: Uint8Array, participant: unknown, topic: string | undefined) {
-    // Only the agent's own acknowledgement counts; anyone else in the room
-    // can publish data, but none of them is an agent participant.
-    const sender = participant as { kind?: ParticipantKind } | undefined;
-    if (topic !== CONTROL_TOPIC || sender?.kind !== ParticipantKind.AGENT) return;
-    let message: unknown;
-    try {
-      message = JSON.parse(new TextDecoder().decode(payload));
-    } catch {
-      return;
-    }
-    const { type, recipientParticipantIdentity } = (message ?? {}) as Record<string, unknown>;
-    if (
-      type !== BRIDGE_MUTED ||
-      recipientParticipantIdentity !== this.room.localParticipant.identity
-    ) {
-      return;
-    }
-    this.takeOverConfirmed = true;
-    this.confirmation?.(true);
+  // The cell fences the agent from everyone on the call, this browser included,
+  // before it connects the caller to you; the connect itself is not visible
+  // here. Someone subscribed to the microphone, and this browser no longer
+  // receiving any agent audio although an agent still publishes a track it
+  // lost, is the take-over as seen here.
+  private fencedNow(): boolean {
+    // Offline, the room's maps are what was last known, not what is.
+    if (this.room.state !== ConnectionState.Connected) return false;
+    const heard = this.microphoneHeard;
+    // A full reconnect publishes the microphone again under a new sid.
+    if (!heard || !this.room.localParticipant.trackPublications.has(heard)) return false;
+    const agents = [...this.room.remoteParticipants.values()].filter(
+      (participant) => participant.kind === ParticipantKind.AGENT,
+    );
+    // An agent that unpublished its audio, or left, fenced nobody; nor does a
+    // loss from before a full reconnect, which rebuilds every publication.
+    const fenced = [...this.agentAudioLost].some((lost) =>
+      agents.some((agent) => agent.audioTrackPublications.get(lost.trackSid) === lost),
+    );
+    // A caller must still be on the call to talk to: one who hung up while
+    // this settled leaves nobody hearing you. As the cell counts callers: not
+    // an agent, a recorder, or another supervisor (listeners are hidden).
+    const caller = [...this.room.remoteParticipants.values()].some(
+      (participant) =>
+        participant.kind !== ParticipantKind.AGENT &&
+        participant.kind !== ParticipantKind.EGRESS &&
+        !participant.identity.startsWith(SUPERVISOR_PREFIX),
+    );
+    return fenced && caller && !agents.some(hearsAgent);
+  }
+
+  private checkTakeOver(): void {
+    this.confirmation?.check();
   }
 
   private async settleJoin(join: JoinResult): Promise<void> {
@@ -455,23 +503,54 @@ export class CallTakeover {
   }
 
   private bindRoomEvents(): void {
-    this.room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-      if (track.kind !== Track.Kind.Audio || !this.isOnCall()) return;
-      this.playback.attach(track as RemoteAudioTrack);
-    });
-    this.room.on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-      if (track.kind !== Track.Kind.Audio) return;
-      this.playback.detach(track as RemoteAudioTrack);
-    });
+    this.room.on(
+      RoomEvent.TrackSubscribed,
+      (track: RemoteTrack, _publication?: unknown, participant?: RemoteParticipant) => {
+        if (track.kind !== Track.Kind.Audio || !this.isOnCall()) return;
+        // The agent's audio reaching this browser again while live means Speko
+        // gave the call back to the agent (after a full reconnect, say): the
+        // take-over is over, and the microphone must not stay on the call.
+        if (this.state.status === 'live' && participant?.kind === ParticipantKind.AGENT) {
+          void this.finish({
+            status: 'failed',
+            error: new SpekoClientError(
+              'The agent has the call again',
+              'DISCONNECTED',
+              'agent_audio_returned',
+            ),
+          });
+          return;
+        }
+        this.playback.attach(track as RemoteAudioTrack);
+        // Agent audio heard again breaks a take-over still settling.
+        this.checkTakeOver();
+      },
+    );
+    this.room.on(
+      RoomEvent.TrackUnsubscribed,
+      (track: RemoteTrack, publication?: RemoteTrackPublication, participant?: RemoteParticipant) => {
+        if (track.kind !== Track.Kind.Audio) return;
+        this.playback.detach(track as RemoteAudioTrack);
+        if (participant?.kind !== ParticipantKind.AGENT || !publication) return;
+        this.agentAudioLost.add(publication);
+        // LiveKit reports the unsubscribe before it clears the publication's
+        // track (and before it drops an unpublished one): read the room after.
+        queueMicrotask(() => this.checkTakeOver());
+      },
+    );
     this.room.on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
       if (isTerminal(this.state)) return;
       this.setSpeakers(this.rolesOf(speakers));
     });
     this.room.on(RoomEvent.AudioPlaybackStatusChanged, () => this.reportIfBlocked());
     this.room.on(
-      RoomEvent.DataReceived,
-      (payload: Uint8Array, participant?: unknown, _kind?: unknown, topic?: string) =>
-        this.onControlData(payload, participant, topic),
+      RoomEvent.LocalTrackSubscribed,
+      (publication: { track?: unknown; trackSid?: string }) => {
+        if (!this.microphone || publication?.track !== this.microphone || !publication.trackSid)
+          return;
+        this.microphoneHeard = publication.trackSid;
+        this.checkTakeOver();
+      },
     );
     this.room.on(RoomEvent.MediaDevicesError, (cause: Error) => {
       if (this.state.status !== 'live') return;
@@ -484,14 +563,18 @@ export class CallTakeover {
     for (const event of [RoomEvent.Connected, RoomEvent.Reconnected]) {
       this.room.on(event, () => {
         if (isTerminal(this.state)) void this.closeRoom();
+        else this.checkTakeOver();
       });
     }
+    // Offline the take-over cannot show: settling starts again once connected.
+    this.room.on(RoomEvent.Reconnecting, () => this.checkTakeOver());
+    this.room.on(RoomEvent.ParticipantDisconnected, () => this.checkTakeOver());
     this.room.on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
       if (isTerminal(this.state)) return;
       if (this.state.status === 'connecting') {
         this.state = { status: 'connecting', earlyDisconnect: { reason } };
         this.playback.clear();
-        this.confirmation?.(false);
+        this.confirmation?.settle(false);
         return;
       }
       if (reason === DisconnectReason.CLIENT_INITIATED) {
@@ -553,7 +636,7 @@ export class CallTakeover {
   // The only way into a terminal state, so no terminal take-over keeps a room
   // or a microphone.
   private terminate(next: Terminal): Promise<void> {
-    this.confirmation?.(false);
+    this.confirmation?.settle(false);
     const closed = this.closeRoom();
     this.microphone?.stop();
     this.playback.clear();
@@ -577,6 +660,12 @@ export class CallTakeover {
     this.speakers = next;
     this.options.onSpeakersChange?.(next);
   }
+}
+
+function hearsAgent(agent: RemoteParticipant): boolean {
+  return [...agent.audioTrackPublications.values()].some(
+    (publication: RemoteTrackPublication) => publication.isSubscribed,
+  );
 }
 
 function isTerminal(state: State): state is Terminal {
