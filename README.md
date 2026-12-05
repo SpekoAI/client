@@ -54,9 +54,11 @@ A Fish Audio Live 3 session has nothing in the browser room that can answer it.
 
 The agent reads no other message from the browser. To add context or an
 instruction during a call, send it from your backend with
-`POST /v1/calls/:id/messages` (`mode: 'context'` or `'instruct'`). Its `202`
-means the message was published to the agent, not that the agent used it: a
-graph agent or a Fish Audio Live 3 room reports it unsupported. Per-session
+`POST /v1/calls/:id/messages` (`mode: 'context'` or `'instruct'`). It needs a
+LiveKit call whose agent worker supports session control; otherwise it answers
+`409 MESSAGES_UNSUPPORTED` and sends nothing. Its `202` means the message was
+published to the agent, not that the agent used it: a graph agent or a Fish
+Audio Live 3 room reports it unsupported. Per-session
 agent settings go on `POST /v1/sessions`.
 
 ## API
