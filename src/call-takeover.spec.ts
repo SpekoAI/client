@@ -4,6 +4,10 @@ type Handler = (...args: unknown[]) => void;
 
 const fake = vi.hoisted(() => ({
   handlers: new Map<string, (...args: unknown[]) => void>(),
+  remoteParticipants: new Map<string, unknown>(),
+  trackPublications: new Map<string, { trackSid: string; track: unknown }>(),
+  published: 0,
+  offline: false,
   connect: vi.fn(async (_url: string, _token: string, _opts?: unknown): Promise<void> => {}),
   disconnect: vi.fn(async (): Promise<void> => {}),
   startAudio: vi.fn(async (): Promise<void> => {}),
@@ -14,7 +18,20 @@ const fake = vi.hoisted(() => ({
 
 vi.mock('livekit-client', () => {
   class FakeRoom {
-    localParticipant = { identity: 'web-join-1', publishTrack: fake.publishTrack };
+    remoteParticipants = fake.remoteParticipants;
+    localParticipant = {
+      identity: 'web-join-1',
+      trackPublications: fake.trackPublications,
+      publishTrack: async (track: unknown, opts?: unknown) => {
+        const result = await fake.publishTrack(track, opts);
+        const trackSid = `TR_mic_${++fake.published}`;
+        fake.trackPublications.set(trackSid, { trackSid, track });
+        return result;
+      },
+    };
+    get state(): string {
+      return fake.offline ? 'reconnecting' : 'connected';
+    }
     get canPlaybackAudio(): boolean {
       return fake.canPlaybackAudio;
     }
@@ -44,9 +61,17 @@ vi.mock('livekit-client', () => {
       Disconnected: 'disconnected',
       AudioPlaybackStatusChanged: 'audioPlaybackStatusChanged',
       MediaDevicesError: 'mediaDevicesError',
-      DataReceived: 'dataReceived',
+      LocalTrackSubscribed: 'localTrackSubscribed',
+      ParticipantDisconnected: 'participantDisconnected',
       Connected: 'connected',
+      Reconnecting: 'reconnecting',
       Reconnected: 'reconnected',
+    },
+    ConnectionState: {
+      Disconnected: 'disconnected',
+      Connecting: 'connecting',
+      Connected: 'connected',
+      Reconnecting: 'reconnecting',
     },
     Track: { Kind: { Audio: 'audio', Video: 'video' }, Source: { Microphone: 'microphone' } },
     TrackEvent: { Ended: 'ended', Muted: 'muted' },
@@ -89,17 +114,72 @@ function microphone() {
   return track;
 }
 
-const AGENT = { identity: 'agent-AJ_1', kind: 4 };
+interface Publication {
+  trackSid: string;
+  isSubscribed: boolean;
+}
+interface RemoteParticipant {
+  identity: string;
+  kind: number;
+  audioTrackPublications: Map<string, Publication>;
+}
 
-/** The agent's acknowledgement once it has gone silent for this browser. */
-function confirm(identity = 'web-join-1', from: unknown = AGENT, type = 'bridge_muted'): void {
-  fire(
-    'dataReceived',
-    new TextEncoder().encode(JSON.stringify({ type, recipientParticipantIdentity: identity })),
-    from,
-    0,
-    'speko.control',
-  );
+/** A remote participant with one audio track, subscribed by this browser. */
+function join(identity: string, kind = KIND.AGENT): RemoteParticipant {
+  const participant = {
+    identity,
+    kind,
+    audioTrackPublications: new Map([[`TR_${identity}`, { trackSid: `TR_${identity}`, isSubscribed: true }]]),
+  };
+  fake.remoteParticipants.set(identity, participant);
+  return participant;
+}
+
+const agent = () => (fake.remoteParticipants.get('agent-1') as RemoteParticipant | undefined) ?? join('agent-1');
+
+/**
+ * This browser loses its subscription to the participant's audio, in LiveKit's
+ * order: the event fires while the publication still reports subscribed, and
+ * only then is it cleared (or, for an unpublished track, removed).
+ */
+function unsubscribe(participant: RemoteParticipant, how: 'fence' | 'unpublish' = 'fence'): void {
+  const publication = participant.audioTrackPublications.get(`TR_${participant.identity}`)!;
+  fire('trackUnsubscribed', { kind: 'audio', detach: () => [] }, publication, participant);
+  publication.isSubscribed = false;
+  if (how === 'unpublish') participant.audioTrackPublications.delete(publication.trackSid);
+}
+
+/** The cell's fence of the agent, as this browser sees it. */
+const fence = () => unsubscribe(agent());
+
+/** A SIP caller on the call subscribes to this browser's microphone as currently published. */
+function heard(): void {
+  if (!fake.remoteParticipants.has('sip_1')) {
+    fake.remoteParticipants.set('sip_1', { identity: 'sip_1', kind: KIND.SIP, audioTrackPublications: new Map() });
+  }
+  fire('localTrackSubscribed', [...fake.trackPublications.values()].at(-1));
+}
+
+/** The cell's take-over as this browser sees it: the caller hears the microphone and the agent is fenced off. */
+function confirm(): void {
+  agent();
+  heard();
+  fence();
+}
+
+/** Runs once the microphone publication is in the room. */
+function afterPublish(step: () => void): void {
+  fake.publishTrack.mockImplementation(async () => {
+    setTimeout(step, 0);
+    return {};
+  });
+}
+
+/** A full reconnect: the microphone is published again under a new sid. */
+function republish(): void {
+  const [old] = [...fake.trackPublications.values()];
+  fake.trackPublications.clear();
+  fake.trackPublications.set('TR_mic_new', { trackSid: 'TR_mic_new', track: old!.track });
 }
 
 let mic = microphone();
@@ -130,15 +210,15 @@ async function connectTakeover(
 
 beforeEach(() => {
   fake.handlers.clear();
+  fake.remoteParticipants.clear();
+  fake.trackPublications.clear();
+  fake.offline = false;
   fake.canPlaybackAudio = true;
   mic = microphone();
   fake.createLocalAudioTrack.mockImplementation(async () => mic);
   fake.connect.mockImplementation(async () => {});
-  // The server confirms once the microphone reaches the call.
-  fake.publishTrack.mockImplementation(async () => {
-    queueMicrotask(() => confirm());
-    return {};
-  });
+  // The cell takes the call over once the microphone reaches it.
+  afterPublish(confirm);
 });
 
 afterEach(() => {
@@ -221,19 +301,189 @@ describe('CallTakeover', () => {
     expect(mic.stop).toHaveBeenCalled();
   });
 
-  it('ignores the server’s mute request and any acknowledgement not from the agent', async () => {
-    fake.publishTrack.mockImplementation(async () => {
-      queueMicrotask(() => {
-        confirm('web-join-other');
-        // The server's request to mute is not proof the agent did.
-        confirm('web-join-1', undefined, 'transfer_completed');
-        // Anyone can publish data; only an agent participant's ack counts.
-        confirm('web-join-1', { identity: 'browser-caller', kind: 0 });
+  it.each(['subscriber', 'fence'] as const)(
+    'one signal alone (%s) is no take-over: TAKE_OVER_FAILED, and the browser leaves',
+    async (only) => {
+      afterPublish(() => {
+        if (only === 'subscriber') {
+          agent();
+          heard();
+        } else {
+          fence();
+        }
       });
-      return {};
+      const statuses: string[] = [];
+      const error = await CallTakeover.connect({
+        url: 'wss://media.test',
+        token: 'tok_join',
+        confirmTimeoutMs: 1300,
+        onStatusChange: (status) => statuses.push(status),
+      }).catch((err: unknown) => err);
+      expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+      expect(statuses).toEqual(['connecting', 'failed']);
+      expect(fake.disconnect).toHaveBeenCalledTimes(1);
+      expect(mic.stop).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('an agent still heard on another track holds the take-over back', async () => {
+    afterPublish(() => {
+      agent();
+      join('agent-2');
+      heard();
+      fence();
     });
-    const error = await connectTakeover({ confirmTimeoutMs: 20 }).catch((err: unknown) => err);
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
     expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it('an agent unpublishing its audio is no fence', async () => {
+    afterPublish(() => {
+      heard();
+      unsubscribe(agent(), 'unpublish');
+    });
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it('a subscriber to a microphone published before a full reconnect, or to another track, is not heard', async () => {
+    afterPublish(() => {
+      heard();
+      republish();
+      fence();
+    });
+    let error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+
+    fake.remoteParticipants.clear();
+    afterPublish(() => {
+      fire('localTrackSubscribed', { trackSid: 'TR_other', track: {} });
+      fence();
+    });
+    error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it('the fence seen before anyone hears the microphone still counts once they do', async () => {
+    afterPublish(() => {
+      fence();
+      setTimeout(heard, 10);
+    });
+    const { takeover } = await connectTakeover();
+    expect(takeover.status).toBe('live');
+  });
+
+  it('waits while offline and settles a full second once reconnected', async () => {
+    afterPublish(() => {
+      confirm();
+      fake.offline = true;
+      fire('reconnecting');
+      setTimeout(() => {
+        fake.offline = false;
+        fire('reconnected');
+      }, 1200);
+    });
+    const started = Date.now();
+    const { takeover, statuses } = await connectTakeover({ confirmTimeoutMs: 4000 });
+    expect(takeover.status).toBe('live');
+    expect(statuses).toEqual(['connecting', 'live']);
+    // Offline, nothing settles; once connected again the second starts over.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2150);
+  });
+
+  it('a caller who hangs up while the take-over settles leaves it unconfirmed', async () => {
+    afterPublish(() => {
+      confirm();
+      setTimeout(() => {
+        fake.remoteParticipants.delete('sip_1');
+        fire('participantDisconnected', { identity: 'sip_1', kind: KIND.SIP });
+      }, 10);
+    });
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+    expect(mic.stop).toHaveBeenCalled();
+  });
+
+  it('another supervisor left in the room is no caller', async () => {
+    afterPublish(() => {
+      fake.remoteParticipants.set('web-join-2', {
+        identity: 'web-join-2',
+        kind: KIND.STANDARD,
+        audioTrackPublications: new Map(),
+      });
+      confirm();
+      setTimeout(() => {
+        fake.remoteParticipants.delete('sip_1');
+        fire('participantDisconnected', { identity: 'sip_1', kind: KIND.SIP });
+      }, 10);
+    });
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it("a full reconnect's own teardown is no fence, even with the microphone heard after it", async () => {
+    afterPublish(() => {
+      const first = agent();
+      // LiveKit rebuilds every remote publication as a new object under the same sid.
+      for (const publication of [...first.audioTrackPublications.values()]) {
+        fire('trackUnsubscribed', { kind: 'audio', detach: () => [] }, publication, first);
+        publication.isSubscribed = false;
+        first.audioTrackPublications.set(publication.trackSid, { trackSid: publication.trackSid, isSubscribed: false });
+      }
+      republish();
+      heard();
+    });
+    const error = await connectTakeover({ confirmTimeoutMs: 1300 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it('agent audio heard again while settling restarts the second; the later fence goes live', async () => {
+    const statuses: string[] = [];
+    let beforeRealFence: string[] = [];
+    afterPublish(() => {
+      const first = agent();
+      heard();
+      unsubscribe(first);
+      setTimeout(() => {
+        // Heard again before the second ends: a break.
+        first.audioTrackPublications.get('TR_agent-1')!.isSubscribed = true;
+        fire(
+          'trackSubscribed',
+          { kind: 'audio', attach: () => Object.assign(document.createElement('audio'), { play: async () => {} }) },
+          {},
+          first,
+        );
+      }, 500);
+      setTimeout(() => {
+        beforeRealFence = [...statuses];
+        unsubscribe(first); // the real fence, later
+      }, 1700);
+    });
+    const takeover = await CallTakeover.connect({
+      url: 'wss://media.test',
+      token: 'tok_join',
+      confirmTimeoutMs: 4000,
+      onStatusChange: (status) => statuses.push(status),
+    });
+    expect(beforeRealFence).toEqual(['connecting']);
+    expect(takeover.status).toBe('live');
+  });
+
+  it('a deadline that ends inside the settling second fails', async () => {
+    afterPublish(confirm);
+    const error = await connectTakeover({ confirmTimeoutMs: 500 }).catch((err: unknown) => err);
+    expect((error as SpekoClientError).code).toBe('TAKE_OVER_FAILED');
+  });
+
+  it("the agent's audio reaching this browser again while live ends the take-over and releases the microphone", async () => {
+    const { takeover, onError } = await connectTakeover();
+    const attach = vi.fn();
+    fire('trackSubscribed', { kind: 'audio', attach }, {}, fake.remoteParticipants.get('agent-1'));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(takeover.status).toBe('failed');
+    expect(onError.mock.calls[0]?.[0].code).toBe('DISCONNECTED');
+    expect(attach).not.toHaveBeenCalled();
+    expect(mic.stop).toHaveBeenCalled();
   });
 
   it('reports a microphone that stops while live, but not its own mute', async () => {
@@ -249,7 +499,7 @@ describe('CallTakeover', () => {
   it('fails MICROPHONE_FAILED when the microphone stops before the confirmation', async () => {
     fake.publishTrack.mockImplementation(async () => {
       mic.handlers.get('ended')?.();
-      queueMicrotask(() => confirm());
+      setTimeout(confirm, 0);
       return {};
     });
     const error = await connectTakeover().catch((err: unknown) => err);

@@ -6,16 +6,16 @@ Speko is a voice agent platform for business phone calls: teams build, test, run
 
 | | |
 |---|---|
-| Install | `npm install @spekoai/client` |
+| Install | `npm install @spekoai/client@next` (1.x) |
 | Docs | https://docs.speko.ai/client |
 | Site | https://speko.com |
 
 ## Install
 
 ```bash
-npm install @spekoai/client
+npm install @spekoai/client@next
 # or
-pnpm add @spekoai/client
+pnpm add @spekoai/client@next
 ```
 
 ## Quick start
@@ -43,11 +43,23 @@ const conversation = await VoiceConversation.create({
 ```ts
 await conversation.setMicMuted(true);
 conversation.setVolume(0.8);
-conversation.sendUserMessage('hello');
-conversation.sendContextualUpdate('user switched to the checkout page');
+await conversation.sendChatMessage('hello'); // a typed turn (see below)
 
 await conversation.endSession();
 ```
+
+`sendChatMessage` sends a typed turn on LiveKit's chat topic, and the agent
+answers it as if it were spoken, where the session's agent takes typed turns.
+A Fish Audio Live 3 session has nothing in the browser room that can answer it.
+
+The agent reads no other message from the browser. To add context or an
+instruction during a call, send it from your backend with
+`POST /v1/calls/:id/messages` (`mode: 'context'` or `'instruct'`). It needs a
+LiveKit call whose agent worker supports session control; otherwise it answers
+`409 MESSAGES_UNSUPPORTED` and sends nothing. Its `202` means the message was
+published to the agent, not that the agent used it: a graph agent or a Fish
+Audio Live 3 room reports it unsupported. Per-session
+agent settings go on `POST /v1/sessions`.
 
 ## API
 
@@ -63,13 +75,13 @@ Do not pass Speko API keys to browser code.
 | `transportToken`   | `string`                 | Browser-safe media transport token returned by your server.                      |
 | `transportUrl`     | `string`                 | Media transport URL returned by your server.                                     |
 
-`conversationToken` and `livekitUrl` are still accepted as legacy aliases.
+1.0 removed the legacy `conversationToken` and `livekitUrl` names: pass `transportToken` and `transportUrl`. See [MIGRATION.md](./MIGRATION.md).
 
 Shared options:
 
 | Option             | Type                     | Description                                                                      |
 | ------------------ | ------------------------ | -------------------------------------------------------------------------------- |
-| `overrides`        | `ConversationOverrides?` | Per-session agent / TTS overrides (prompt, firstMessage, language, voice, speed).|
+| `overrides`        | `ConversationOverrides?` | Not applied: the agent ignores browser overrides. Set agent config on `POST /v1/sessions`. |
 | `inputDeviceId`    | `string?`                | Specific microphone deviceId.                                                    |
 | `outputDeviceId`   | `string?`                | Specific speaker deviceId.                                                       |
 | `audioConstraints` | `AudioConstraints?`      | `echoCancellation`, `noiseSuppression`, `autoGainControl` flags.                 |
@@ -81,8 +93,8 @@ Shared options:
 - `isOpen(): boolean`
 - `setMicMuted(muted: boolean): Promise<void>`
 - `setVolume(volume: number): void`
-- `sendUserMessage(text: string): void`
-- `sendContextualUpdate(text: string): void`
+- `sendChatMessage(text: string): Promise<void>`: a typed turn
+- `sendUserMessage(text: string): void` and `sendContextualUpdate(text: string): void`: kept from 0.x; the agent ignores both. Use `sendChatMessage`, or `POST /v1/calls/:id/messages` from your backend
 - `endSession(): Promise<void>`
 
 ## Listen to a live call
@@ -159,9 +171,15 @@ await takeover.handBack();
 
 `connect()` asks for the microphone before it joins and rejects with
 `MICROPHONE_FAILED` if the browser gives none; nothing joined the call then.
-It resolves once Speko confirms the take-over, and rejects with
-`TAKE_OVER_FAILED` if that does not happen within 20 seconds (the agent keeps
-the call).
+It resolves once the take-over shows in the room: someone hears your
+microphone and this browser no longer receives the agent's audio, because
+Speko cut the agent off. It rejects with `TAKE_OVER_FAILED` if that does not
+show within 20 seconds (`confirmTimeoutMs`; the agent keeps the call). Both
+signals must hold together for one second without a break, while connected,
+and that second counts against `confirmTimeoutMs`: a timeout of 1000 ms or
+less can never go live, so keep it well above that. If the
+agent's audio reaches the browser again while you are live, the take-over
+fails with `DISCONNECTED` and the microphone is released.
 Disconnect a `CallListener` on the same call first, or you hear it twice.
 
 ## License
