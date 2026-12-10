@@ -94,7 +94,7 @@ Shared options:
 - `setMicMuted(muted: boolean): Promise<void>`
 - `setVolume(volume: number): void`
 - `sendChatMessage(text: string): Promise<void>`: a typed turn
-- `sendUserMessage(text: string): void` and `sendContextualUpdate(text: string): void`: kept from 0.x; the agent ignores both. Use `sendChatMessage`, or `POST /v1/calls/:id/messages` from your backend
+- `sendUserMessage(text)` aliases `sendChatMessage(text)`. Await either to detect send failures. `sendContextualUpdate(text)` awaits the `sendContext` callback supplied when joining. Use that callback to call your own authenticated backend, which sends `POST /v1/calls/:id/messages` with `mode: "context"` for the authorized call.
 - `endSession(): Promise<void>`
 
 ## Listen to a live call

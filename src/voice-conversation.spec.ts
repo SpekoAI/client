@@ -3,6 +3,7 @@ import type { ConversationCallbacks, ConversationMessage } from './types.js';
 
 const connectMock = vi.fn(async () => 'conv_xyz');
 const constructorSpy = vi.fn();
+const sendChatTextMock = vi.fn(async (_text: string) => undefined);
 
 vi.mock('./webrtc-connection.js', () => {
   class MockWebRTCConnection {
@@ -15,7 +16,7 @@ vi.mock('./webrtc-connection.js', () => {
     setMicMuted = vi.fn(async () => undefined);
     setVolume = vi.fn();
     publish = vi.fn();
-    sendChatText = vi.fn(async () => undefined);
+    sendChatText = sendChatTextMock;
   }
   return { WebRTCConnection: MockWebRTCConnection };
 });
@@ -239,5 +240,31 @@ describe('VoiceConversation — onTranscript and transcript getter', () => {
     fireMessage({ source: 'user', text: 'user text', isFinal: true, segmentId: 'u1' });
 
     expect(conv.transcript).toHaveLength(2);
+  });
+});
+
+describe('room chat and context', () => {
+  it('routes user messages through native chat and context through the backend callback', async () => {
+    sendChatTextMock.mockClear();
+    const sendContext = vi.fn(async (_text: string) => undefined);
+    const conversation = await VoiceConversation.create({
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
+      sendContext,
+    });
+    await conversation.sendUserMessage('Hello');
+    await conversation.sendContextualUpdate('The account is verified.');
+    expect(sendChatTextMock).toHaveBeenCalledExactlyOnceWith('Hello');
+    expect(sendContext).toHaveBeenCalledExactlyOnceWith('The account is verified.');
+  });
+
+  it('reports a missing context handler', async () => {
+    const conversation = await VoiceConversation.create({
+      transportToken: 'tok',
+      transportUrl: 'wss://lk.example',
+    });
+    await expect(conversation.sendContextualUpdate('Context')).rejects.toMatchObject({
+      code: 'SESSION_REQUEST_FAILED',
+    });
   });
 });
