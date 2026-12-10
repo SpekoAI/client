@@ -253,9 +253,9 @@ describe('room chat and context', () => {
       sendContext,
     });
     await conversation.sendUserMessage('Hello');
-    await conversation.sendContextualUpdate('The account is verified.');
+    await conversation.sendContextualUpdate('refresh-account-status');
     expect(sendChatTextMock).toHaveBeenCalledExactlyOnceWith('Hello');
-    expect(sendContext).toHaveBeenCalledExactlyOnceWith('The account is verified.');
+    expect(sendContext).toHaveBeenCalledExactlyOnceWith('refresh-account-status');
   });
 
   it('reports a missing context handler', async () => {

@@ -52,8 +52,9 @@ await conversation.endSession();
 answers it as if it were spoken, where the session's agent takes typed turns.
 A Fish Audio Live 3 session has nothing in the browser room that can answer it.
 
-The agent reads no other message from the browser. To add context or an
-instruction during a call, send it from your backend with
+### Room context
+
+To add context or an instruction during a call, send it from your backend with
 `POST /v1/calls/:id/messages` (`mode: 'context'` or `'instruct'`). It needs a
 LiveKit call whose agent worker supports session control; otherwise it answers
 `409 MESSAGES_UNSUPPORTED` and sends nothing. Its `202` means the message was
@@ -77,11 +78,16 @@ Do not pass Speko API keys to browser code.
 
 1.0 removed the legacy `conversationToken` and `livekitUrl` names: pass `transportToken` and `transportUrl`. See [MIGRATION.md](./MIGRATION.md).
 
+The backend authorizes the signed-in user for the call and validates or derives
+trusted facts from server-owned data. Use the native room chat path for ordinary
+user messages. Keep the Speko credential on the backend.
+
 Shared options:
 
 | Option             | Type                     | Description                                                                      |
 | ------------------ | ------------------------ | -------------------------------------------------------------------------------- |
 | `overrides`        | `ConversationOverrides?` | Not applied: the agent ignores browser overrides. Set agent config on `POST /v1/sessions`. |
+| `sendContext` | `(text: string) => Promise<void>` | Optional callback to the application backend. Required by `sendContextualUpdate`. |
 | `inputDeviceId`    | `string?`                | Specific microphone deviceId.                                                    |
 | `outputDeviceId`   | `string?`                | Specific speaker deviceId.                                                       |
 | `audioConstraints` | `AudioConstraints?`      | `echoCancellation`, `noiseSuppression`, `autoGainControl` flags.                 |
@@ -94,7 +100,8 @@ Shared options:
 - `setMicMuted(muted: boolean): Promise<void>`
 - `setVolume(volume: number): void`
 - `sendChatMessage(text: string): Promise<void>`: a typed turn
-- `sendUserMessage(text)` aliases `sendChatMessage(text)`. Await either to detect send failures. `sendContextualUpdate(text)` awaits the `sendContext` callback supplied when joining. Use that callback to call your own authenticated backend, which sends `POST /v1/calls/:id/messages` with `mode: "context"` for the authorized call.
+- `sendUserMessage(text: string): Promise<void>`: aliases `sendChatMessage`.
+- `sendContextualUpdate(text: string): Promise<void>`: submits context through the configured `sendContext` callback. Await it to handle backend or transport refusals.
 - `endSession(): Promise<void>`
 
 ## Listen to a live call

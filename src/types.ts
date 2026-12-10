@@ -91,7 +91,8 @@ export interface ConversationCallbacks {
 export interface ConversationCommonOptions extends ConversationCallbacks {
   readonly overrides?: ConversationOverrides;
   /** Send contextual updates through your authenticated application backend.
-   * Bind the callback to the call created by that backend. */
+   * Authorize the end user for that call and derive trusted context in your
+   * backend. Its Speko credential stays on the server. */
   readonly sendContext?: (text: string) => Promise<void>;
   readonly inputDeviceId?: string;
   readonly outputDeviceId?: string;

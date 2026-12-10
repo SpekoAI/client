@@ -7,7 +7,17 @@
 | `VoiceConversation.create({ conversationToken, livekitUrl })` and `Conversation.startSession(...)`, which takes the same options | `VoiceConversation.create({ transportToken, transportUrl, transport })`, the fields `POST /v1/sessions` returns. Your backend must forward `transportToken` and `transportUrl` (and `transport` for a Daily session). The old names throw a `TypeError`, also next to the new ones |
 | `RealtimeVoiceConversation.create({ wsUrl, wsToken })` or a provider-direct session | Removed. Every session, speech-to-speech included, is a media room: create it on your backend with `POST /v1/sessions` and `mode: 's2s'`, then join it with `VoiceConversation.create` |
 | `RealtimeConversationOptions` type | Removed |
-| `sendUserMessage`, `sendContextualUpdate`, `overrides` | Await `sendUserMessage` for the same typed turn as `sendChatMessage`. Pass a `sendContext(text)` callback to route `sendContextualUpdate` through your backend to `POST /v1/calls/:id/messages` with `mode: "context"`. Apply agent settings at `POST /v1/sessions`. Typed turns and backend context need a worker and model that accept them. |
+| `sendUserMessage`, `sendContextualUpdate`, `overrides` | Await both message methods. `sendUserMessage` sends a native room chat turn. `sendContextualUpdate` requires a `sendContext(text)` callback to your authenticated backend. See [room context requirements](./README.md#room-context). Apply agent settings at `POST /v1/sessions`. |
 | `CallTakeover.connect` resolved on the agent's `bridge_muted` acknowledgement | It resolves once the take-over shows in the room (someone hears your microphone and the agent's audio stops reaching you) and has held for one second, which counts against `confirmTimeoutMs`. The options are unchanged, but a `confirmTimeoutMs` of 1000 ms or less can no longer go live |
 
 `CallListener` and the transcript helpers are unchanged.
+
+Await context updates and handle a rejected submission:
+
+```ts
+try {
+  await conversation.sendContextualUpdate('refresh-account-status');
+} catch (error) {
+  showContextUpdateFailed(error);
+}
+```
