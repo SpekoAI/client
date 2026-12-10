@@ -53,8 +53,7 @@ export interface TtsOverrides {
  * INERT: the agent reads none of these. `WebRTCConnection.publish` sends them
  * with no topic, and the LiveKit agent worker (platform-agents
  * `speko_agent_livekit/session_control.py`) reads only `speko.control`
- * packets the server sent, of the types it knows. The same holds for
- * `sendUserMessage` and `sendContextualUpdate`.
+ * packets the server sent, of the types it knows.
  *
  * Per-session agent config that does take effect is set server-side on
  * `POST /v1/sessions`, where page JavaScript cannot forge it; context during
@@ -91,6 +90,10 @@ export interface ConversationCallbacks {
 
 export interface ConversationCommonOptions extends ConversationCallbacks {
   readonly overrides?: ConversationOverrides;
+  /** Send contextual updates through your authenticated application backend.
+   * Authorize the end user for that call and derive trusted context in your
+   * backend. Its Speko credential stays on the server. */
+  readonly sendContext?: (text: string) => Promise<void>;
   readonly inputDeviceId?: string;
   readonly outputDeviceId?: string;
   readonly audioConstraints?: AudioConstraints;

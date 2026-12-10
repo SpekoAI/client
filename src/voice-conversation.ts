@@ -1,5 +1,6 @@
 import type { ConversationConnection } from './connection.js';
 import { DailyConnection } from './daily-connection.js';
+import { SpekoClientError } from './errors.js';
 import { reconcileTranscript } from './transcript.js';
 import type { ConversationMessage, CreateOptions } from './types.js';
 import { WebRTCConnection } from './webrtc-connection.js';
@@ -15,7 +16,11 @@ export class VoiceConversation {
   private conversationId = '';
   private readonly _cell: TranscriptCell;
 
-  private constructor(connection: ConversationConnection, cell: TranscriptCell) {
+  private constructor(
+    connection: ConversationConnection,
+    cell: TranscriptCell,
+    private readonly sendContext: CreateOptions['sendContext'],
+  ) {
     this.connection = connection;
     this._cell = cell;
   }
@@ -84,7 +89,7 @@ export class VoiceConversation {
             ...common,
           });
 
-    const conv = new VoiceConversation(connection, cell);
+    const conv = new VoiceConversation(connection, cell, options.sendContext);
     conv.conversationId = await connection.connect();
     return conv;
   }
@@ -127,22 +132,24 @@ export class VoiceConversation {
     await this.connection.startAudioPlayback();
   }
 
-  /** Kept from 0.x; the agent ignores it. Use {@link sendChatMessage}. */
-  sendUserMessage(text: string): void {
-    this.connection.publish({ type: 'user_message', text });
+  /** Send a user turn over the room's native text channel. */
+  sendUserMessage(text: string): Promise<void> {
+    return this.sendChatMessage(text);
   }
 
-  /**
-   * Send a typed message to the agent over LiveKit's native text channel, so it
-   * responds with voice + transcription just like a spoken turn. Preferred over
-   * `sendUserMessage` when driving a LiveKit Agents worker.
-   */
+  /** Send a typed message to the agent over the room's native text channel. */
   async sendChatMessage(text: string): Promise<void> {
     await this.connection.sendChatText(text);
   }
 
-  /** Kept from 0.x; the agent ignores it. Send context from your backend with `POST /v1/calls/:id/messages`. */
-  sendContextualUpdate(text: string): void {
-    this.connection.publish({ type: 'contextual_update', text });
+  /** Update the agent's context through the application's authenticated backend. */
+  async sendContextualUpdate(text: string): Promise<void> {
+    if (!this.isOpen()) {
+      throw new SpekoClientError('Cannot update context before connection is established', 'NOT_CONNECTED');
+    }
+    if (!this.sendContext) {
+      throw new SpekoClientError('Set sendContext to send context through your backend.', 'SESSION_REQUEST_FAILED');
+    }
+    await this.sendContext(text);
   }
 }
