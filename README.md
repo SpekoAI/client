@@ -212,4 +212,3 @@ Use `setMicMuted` or `setVolume` for local controls. `onEvent` receives provider
 events, including tool calls. Reply with `sendToolResult(callId, output)`. Call
 `endSession()` to release the microphone and close the provider connection.
 If playback is blocked, call `startAudioPlayback()` from a user gesture.
-
