@@ -200,13 +200,16 @@ connects a microphone directly to xAI Realtime over WebSocket or to OpenAI
 Realtime over WebRTC. Keep permanent Speko and provider keys on your backend.
 
 Have your backend issue a BYOK client-placement plan with
-`POST /v1/session-plans` or the TypeScript SDK's
+`POST /v1/session-plans` or the TypeScript 1.x SDK with xAI and OpenAI direct support via
 `speko.realtime.createPlan({ provider, model })`. Mint a short-lived provider
 token under your own provider account. For OpenAI, configure that token with
 the same model as the plan. Return the plan and ephemeral token to the browser
 only after authorizing the user. The cell needs a signed BYOK Gateway route
-for the selected model. Managed xAI and OpenAI provider-direct sessions are
-refused.
+for the selected model. The OpenAI route must select HTTPS WebRTC on
+`https://api.openai.com/v1/realtime/calls` for the requested model and region.
+Managed xAI and OpenAI provider-direct sessions are refused. A pending browser
+microphone permission prompt delays setup. The plan must still be valid when
+the user grants access.
 
 Use `setMicMuted` or `setVolume` for local controls. `onEvent` receives provider
 events, including tool calls. Reply with `sendToolResult(callId, output)`. Call

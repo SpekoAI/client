@@ -61,12 +61,14 @@ export class RealtimeVoiceConversation {
   private mode: ConversationMode = 'listening';
   private nextAudioAt = 0;
   private messages: ConversationMessage[] = [];
+  private readonly transcriptDeltas = new Map<string, string>();
 
   private constructor(private readonly options: RealtimeConversationOptions, private readonly provider: Provider) {}
 
   static async create(options: RealtimeConversationOptions): Promise<RealtimeVoiceConversation> {
     const provider = validatePlan(options);
-    const conversation = new RealtimeVoiceConversation(options, provider);
+    const plan = {...options.plan, execution: {...options.plan.execution}, route: {...options.plan.route}};
+    const conversation = new RealtimeVoiceConversation({...options, plan}, provider);
     await conversation.connect();
     return conversation;
   }
@@ -121,7 +123,6 @@ export class RealtimeVoiceConversation {
       validatePlan(this.options);
       this.context = new AudioContext();
       this.gain = this.context.createGain();
-      this.gain.connect(this.context.destination);
       const timedOut = new Promise<never>((_, reject) => {
         timeout = setTimeout(() => {
           reject(new Error('Realtime conversation did not become ready.'));
@@ -130,10 +131,15 @@ export class RealtimeVoiceConversation {
       });
       await Promise.race([timedOut, this.openTransport(abort.signal)]);
       if (this.status !== 'connecting') throw new Error('Provider connection closed during setup.');
+      this.gain.connect(this.context.destination);
       this.stream.getAudioTracks().forEach(track => { track.enabled = true; });
       this.setStatus('connected');
       this.options.onConnect?.({conversationId: this.getId()});
-      void this.startAudioPlayback().catch(() => this.options.onAudioPlaybackBlocked?.());
+      const suspended = this.context.state === 'suspended';
+      if (suspended) this.options.onAudioPlaybackBlocked?.();
+      void this.startAudioPlayback().catch(() => {
+        if (!suspended) this.options.onAudioPlaybackBlocked?.();
+      });
     } catch (error) {
       if (this.status !== 'disconnected') {
         this.cleanup();
@@ -149,7 +155,7 @@ export class RealtimeVoiceConversation {
   private async openTransport(signal: AbortSignal): Promise<void> {
     const {route} = this.options.plan;
     if (this.provider === 'xai') {
-      const url = new URL(route.endpoint);
+      const url = new URL(routes.xai.endpoint);
       url.searchParams.set('model', route.model);
       this.socket = new WebSocket(url, [`xai-client-secret.${this.options.providerToken}`]);
       await this.acceptSetup(this.socket);
@@ -171,13 +177,11 @@ export class RealtimeVoiceConversation {
       this.remote = this.context!.createMediaStreamSource(new MediaStream([event.track]));
       this.remote.connect(this.gain!);
     });
-    const accepted = this.acceptSetup(channel);
-    peer.addEventListener('connectionstatechange', () => {
-      if (this.peer === peer && (peer.connectionState === 'closed' || peer.connectionState === 'failed')) {
-        channel.close();
-      }
-    });
+    const accepted = this.acceptSetup(channel, peer);
     await Promise.all([this.exchangeSDP(peer, signal), accepted]);
+    if (channel.readyState !== 'open' || peer.connectionState === 'closed' || peer.connectionState === 'failed') {
+      throw new Error('OpenAI connection closed during setup.');
+    }
   }
 
   private async exchangeSDP(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
@@ -185,7 +189,7 @@ export class RealtimeVoiceConversation {
     const sdp = peer.localDescription?.sdp;
     if (!sdp) throw new Error('OpenAI Realtime offer has no SDP.');
     signal.throwIfAborted();
-    const response = await fetch(this.options.plan.route.endpoint, {
+    const response = await fetch(routes.openai.endpoint, {
       method: 'POST', redirect: 'error', signal,
       headers: {Authorization: `Bearer ${this.options.providerToken}`, 'Content-Type': 'application/sdp'},
       body: sdp,
@@ -197,13 +201,14 @@ export class RealtimeVoiceConversation {
     await peer.setRemoteDescription({type: 'answer', sdp: answer});
   }
 
-  private acceptSetup(transport: WebSocket | RTCDataChannel): Promise<void> {
+  private acceptSetup(transport: WebSocket | RTCDataChannel, peer?: RTCPeerConnection): Promise<void> {
     const target: EventTarget = transport;
     return new Promise((resolve, reject) => {
+      let activeModel: unknown;
       const active = () => transport === this.socket || transport === this.channel;
-      const fail = (reason: 'agent' | 'error') => {
+      const fail = (reason: 'agent' | 'error', message = 'Provider connection closed during setup.') => {
         if (!active()) return;
-        if (this.status === 'connecting') reject(new Error('Provider connection closed during setup.'));
+        if (this.status === 'connecting') reject(new Error(message));
         this.finish(reason);
       };
       target.addEventListener('open', () => {
@@ -219,17 +224,30 @@ export class RealtimeVoiceConversation {
           if (!frame || typeof frame !== 'object' || Array.isArray(frame)) return;
         } catch { return; }
         if (this.status === 'connecting') {
-          if (frame.type === 'session.updated') resolve();
           if (frame.type === 'error') {
-            reject(new Error('The provider did not accept the Realtime session setup.'));
-            this.finish('error');
+            fail('error', 'The provider did not accept the Realtime session setup.');
+            return;
           }
+          if (peer && (frame.type === 'session.created' || frame.type === 'session.updated')) {
+            const reported = (frame.session as {model?: unknown} | undefined)?.model;
+            activeModel = reported ?? activeModel;
+            if ((activeModel !== undefined || frame.type === 'session.updated') &&
+                !matchesModel(this.options.plan.route.model, activeModel)) {
+              fail('error', 'OpenAI Realtime session model differs from the Cell plan.');
+              return;
+            }
+          }
+          if (frame.type === 'session.updated') resolve();
           return;
         }
         this.handleEvent(frame);
       });
       target.addEventListener('error', () => fail('error'));
       target.addEventListener('close', () => fail('agent'));
+      peer?.addEventListener('connectionstatechange', () => {
+        if (peer.connectionState === 'failed') fail('error');
+        if (peer.connectionState === 'closed') fail('agent');
+      });
     });
   }
 
@@ -248,11 +266,11 @@ export class RealtimeVoiceConversation {
         this.addTranscript('user', frame.transcript, frame.type.endsWith('.completed'), frame.item_id);
         break;
       case 'conversation.item.input_audio_transcription.delta':
-        this.addTranscript('user', frame.delta, false);
+        this.addTranscript('user', frame.delta, false, frame.item_id, true);
         break;
       case 'response.output_audio_transcript.delta':
       case 'response.audio_transcript.delta':
-        this.addTranscript('agent', frame.delta, false);
+        this.addTranscript('agent', frame.delta, false, frame.item_id, true);
         break;
       case 'response.output_audio_transcript.done':
       case 'response.audio_transcript.done':
@@ -276,11 +294,19 @@ export class RealtimeVoiceConversation {
     this.options.onEvent?.(frame);
   }
 
-  private addTranscript(source: 'user' | 'agent', value: unknown, isFinal: boolean, id?: unknown): void {
-    if (typeof value !== 'string' || !value) return;
-    const message = {
-      source, text: value, isFinal, ...(typeof id === 'string' && id ? {segmentId: id} : {}),
-    };
+  private addTranscript(
+    source: 'user' | 'agent', value: unknown, isFinal: boolean, id?: unknown, delta = false,
+  ): void {
+    const segmentId = typeof id === 'string' && id ? id : undefined;
+    let text = typeof value === 'string' ? value : '';
+    if (segmentId) {
+      const key = source + ':' + segmentId;
+      if (delta || (isFinal && !text)) text = (this.transcriptDeltas.get(key) ?? '') + text;
+      if (isFinal) this.transcriptDeltas.delete(key);
+      else this.transcriptDeltas.set(key, text);
+    }
+    if (!text) return;
+    const message = {source, text, isFinal, ...(segmentId ? {segmentId} : {})};
     this.messages = reconcileTranscript(this.messages, message);
     this.options.onMessage?.(message);
     this.options.onTranscript?.(this.messages);
@@ -370,6 +396,7 @@ export class RealtimeVoiceConversation {
     peer?.close();
     this.stream?.getTracks().forEach(track => track.stop());
     this.stopPlayback();
+    this.transcriptDeltas.clear();
     this.worklet?.port.close();
     this.worklet?.disconnect();
     this.processor?.disconnect();
@@ -417,7 +444,7 @@ function validatePlan(options: RealtimeConversationOptions): Provider {
       !(Date.parse(plan.expires_at) > Date.now())) {
     throw new TypeError('Expected an unexpired BYOK xAI or OpenAI direct realtime plan.');
   }
-  const pattern = provider === 'openai' ? /^ek_[a-zA-Z0-9_-]+$/ : /^[a-zA-Z0-9._~-]+$/;
+  const pattern = provider === 'openai' ? /^ek_[a-zA-Z0-9_-]+$/ : /^(?!sk[_-]|ek_|gwt1\.|Bearer\.)[a-zA-Z0-9._~-]+$/;
   if (typeof providerToken !== 'string' || !pattern.test(providerToken)) {
     throw new TypeError('Expected a provider ephemeral token.');
   }
@@ -428,7 +455,7 @@ function sessionUpdate(provider: Provider, options: RealtimeConversationOptions)
   const voice = options.plan.route.voice;
   const format = {type: 'audio/pcm', rate: sampleRate};
   const audio = provider === 'xai'
-    ? {input: {format}, output: {format}}
+    ? {input: {format, transcription: {model: 'grok-transcribe'}}, output: {format}}
     : {input: {format, transcription: {model: 'gpt-4o-mini-transcribe'}, turn_detection: {type: 'server_vad'}},
         output: {format, ...(voice ? {voice} : {})}};
   return {type: 'session.update', session: {
@@ -438,6 +465,12 @@ function sessionUpdate(provider: Provider, options: RealtimeConversationOptions)
     ...(options.instructions === undefined ? {} : {instructions: options.instructions}),
     ...(options.tools?.length ? {tools: options.tools.map(tool => ({...tool, type: 'function'})), tool_choice: 'auto'} : {}),
   }};
+}
+
+function matchesModel(expected: string, actual: unknown): boolean {
+  if (actual === expected) return true;
+  return typeof actual === 'string' && actual.startsWith(expected + '-') &&
+    /^\d{4}-\d{2}-\d{2}$/.test(actual.slice(expected.length + 1));
 }
 
 function encodeBase64(bytes: Uint8Array): string {
