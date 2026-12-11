@@ -57,7 +57,7 @@ class Peer extends EventTarget {
   readonly addTrack = vi.fn();
   localDescription?: {sdp: string};
 
-  constructor() { super(); this.channel.model = 'gpt-realtime-2025-08-28'; Peer.peer = this; }
+  constructor() { super(); this.channel.model = 'gpt-realtime'; Peer.peer = this; }
   createDataChannel = vi.fn(() => this.channel);
   async createOffer() { return {sdp: 'offer'}; }
   async setLocalDescription(offer: {sdp: string}) { this.localDescription = offer; }
@@ -96,7 +96,7 @@ it('rejects managed and substituted xAI routes before asking for microphone acce
     plan: {...source, route: {...source.route, endpoint: 'wss://unrelated.test/v1/realtime'}},
     providerToken: 'test',
   })).rejects.toThrow('BYOK');
-  for (const providerToken of ['sk_speko_test', 'gwt1.cell-event-token']) {
+  for (const providerToken of ['sk_speko_test', 'gwt1.cell-event-token', 'eyJheader.payload.signature', 'AIza' + 'x'.repeat(35)]) {
     await expect(RealtimeVoiceConversation.create({plan: source, providerToken})).rejects.toThrow('ephemeral');
   }
   expect(mic).not.toHaveBeenCalled();
@@ -169,12 +169,49 @@ it('uses the OpenAI customer secret only for SDP exchange', async () => {
 it('closes a peer whose OpenAI token selected a different model', async () => {
   const {track} = fakeMedia();
   vi.stubGlobal('RTCPeerConnection', class extends Peer {
-    constructor() { super(); this.channel.model = 'other-model'; }
+    constructor() { super(); this.channel.model = 'gpt-realtime-2025-08-28'; }
   });
   vi.stubGlobal('fetch', vi.fn(async () => new Response('answer', {status: 201})));
   await expect(RealtimeVoiceConversation.create({
     plan: plan('openai'), providerToken: 'ek_customer',
   })).rejects.toThrow('differs from the Cell plan');
   expect(Peer.peer.close).toHaveBeenCalledOnce();
+  expect(track.stop).toHaveBeenCalledOnce();
+});
+
+
+it('cleans up if a callback throws while disconnecting', async () => {
+  const {track} = fakeMedia();
+  vi.stubGlobal('RTCPeerConnection', Peer);
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('answer', {status: 201})));
+  const conversation = await RealtimeVoiceConversation.create({
+    plan: plan('openai'), providerToken: 'ek_customer',
+    onStatusChange: status => { if (status === 'disconnecting') throw new Error('UI callback'); },
+  });
+  await expect(conversation.endSession()).rejects.toThrow('UI callback');
+  expect(conversation.isOpen()).toBe(false);
+  expect(Peer.peer.close).toHaveBeenCalledOnce();
+  expect(track.stop).toHaveBeenCalledOnce();
+});
+
+it('never sends SDP if the plan expires while preparing the offer', async () => {
+  const {track} = fakeMedia();
+  const source = plan('openai');
+  vi.stubGlobal('RTCPeerConnection', class extends Peer {
+    override async createOffer() {
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse(source.expires_at) + 1);
+      return super.createOffer();
+    }
+  });
+  const signaling = vi.fn();
+  vi.stubGlobal('fetch', signaling);
+  try {
+    await expect(RealtimeVoiceConversation.create({
+      plan: source, providerToken: 'ek_customer',
+    })).rejects.toThrow('expired');
+  } finally {
+    vi.restoreAllMocks();
+  }
+  expect(signaling).not.toHaveBeenCalled();
   expect(track.stop).toHaveBeenCalledOnce();
 });

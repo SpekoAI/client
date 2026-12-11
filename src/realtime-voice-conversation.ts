@@ -189,6 +189,9 @@ export class RealtimeVoiceConversation {
     const sdp = peer.localDescription?.sdp;
     if (!sdp) throw new Error('OpenAI Realtime offer has no SDP.');
     signal.throwIfAborted();
+    if (Date.parse(this.options.plan.expires_at) <= Date.now()) {
+      throw new Error('The BYOK realtime plan expired during WebRTC setup.');
+    }
     const response = await fetch(routes.openai.endpoint, {
       method: 'POST', redirect: 'error', signal,
       headers: {Authorization: `Bearer ${this.options.providerToken}`, 'Content-Type': 'application/sdp'},
@@ -232,7 +235,7 @@ export class RealtimeVoiceConversation {
             const reported = (frame.session as {model?: unknown} | undefined)?.model;
             activeModel = reported ?? activeModel;
             if ((activeModel !== undefined || frame.type === 'session.updated') &&
-                !matchesModel(this.options.plan.route.model, activeModel)) {
+                activeModel !== this.options.plan.route.model) {
               fail('error', 'OpenAI Realtime session model differs from the Cell plan.');
               return;
             }
@@ -412,9 +415,12 @@ export class RealtimeVoiceConversation {
   private finish(reason: DisconnectionReason): void {
     const notify = this.status === 'connected';
     if (this.status === 'disconnected') return;
-    if (notify) this.setStatus('disconnecting');
-    this.cleanup();
-    this.setStatus('disconnected');
+    try {
+      if (notify) this.setStatus('disconnecting');
+    } finally {
+      try { this.cleanup(); }
+      finally { this.setStatus('disconnected'); }
+    }
     if (notify) this.options.onDisconnect?.({reason});
   }
 
@@ -444,7 +450,7 @@ function validatePlan(options: RealtimeConversationOptions): Provider {
       !(Date.parse(plan.expires_at) > Date.now())) {
     throw new TypeError('Expected an unexpired BYOK xAI or OpenAI direct realtime plan.');
   }
-  const pattern = provider === 'openai' ? /^ek_[a-zA-Z0-9_-]+$/ : /^(?!sk[_-]|ek_|gwt1\.|Bearer\.)[a-zA-Z0-9._~-]+$/;
+  const pattern = provider === 'openai' ? /^ek_[a-zA-Z0-9_-]+$/ : /^(?!sk[_-]|ek_|gwt1\.|Bearer\.|AIza[A-Za-z0-9_-]{35}$|eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$)[a-zA-Z0-9._~-]+$/;
   if (typeof providerToken !== 'string' || !pattern.test(providerToken)) {
     throw new TypeError('Expected a provider ephemeral token.');
   }
@@ -465,12 +471,6 @@ function sessionUpdate(provider: Provider, options: RealtimeConversationOptions)
     ...(options.instructions === undefined ? {} : {instructions: options.instructions}),
     ...(options.tools?.length ? {tools: options.tools.map(tool => ({...tool, type: 'function'})), tool_choice: 'auto'} : {}),
   }};
-}
-
-function matchesModel(expected: string, actual: unknown): boolean {
-  if (actual === expected) return true;
-  return typeof actual === 'string' && actual.startsWith(expected + '-') &&
-    /^\d{4}-\d{2}-\d{2}$/.test(actual.slice(expected.length + 1));
 }
 
 function encodeBase64(bytes: Uint8Array): string {
