@@ -34,3 +34,8 @@ export type {
   TtsOverrides,
 } from './types.js';
 export { VoiceConversation } from './voice-conversation.js';
+export {
+  RealtimeVoiceConversation,
+  type RealtimeConversationOptions,
+  type RealtimeConversationPlan,
+} from './realtime-voice-conversation.js';
