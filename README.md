@@ -192,3 +192,31 @@ Disconnect a `CallListener` on the same call first, or you hear it twice.
 ## License
 
 MIT
+
+## Provider-direct realtime
+
+`RealtimeVoiceConversation.create({ plan, providerToken, onTranscript, onEvent })`
+connects a microphone directly to xAI Realtime over WebSocket or to OpenAI
+Realtime over WebRTC. Keep permanent Speko and provider keys on your backend.
+
+Have your backend issue a BYOK client-placement plan with
+`POST /v1/session-plans` or the TypeScript 1.x SDK with xAI and OpenAI direct support via
+`speko.realtime.createPlan({ provider, model })`. Mint a short-lived provider
+token under your own provider account. For OpenAI, configure that token with
+the same exact model ID as the plan. Use the versioned ID if OpenAI reports a
+concrete snapshot for an alias. Return the plan and ephemeral token to the browser
+only after authorizing the user. The cell needs a signed BYOK Gateway route
+for the selected model. The OpenAI route must select HTTPS WebRTC on
+`https://api.openai.com/v1/realtime/calls` for the requested model and region.
+Managed xAI and OpenAI provider-direct sessions are refused. A pending browser
+microphone permission prompt delays setup. The plan must still be valid when
+the user grants access.
+
+Use `setMicMuted` or `setVolume` for local controls. `onEvent` receives provider
+events, including tool calls. Reply with `sendToolResult(callId, output)`. Call
+`endSession()` to release the microphone and close the provider connection.
+If playback is blocked, call `startAudioPlayback()` from a user gesture.
+
+If the provider sends an older transcript final after several interleaved
+turns, the reconciled transcript can replace a newer partial. Use the raw
+`onEvent` provider items when your app needs to reconcile that case.
